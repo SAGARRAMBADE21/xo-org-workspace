@@ -1,91 +1,79 @@
 import { NextResponse } from "next/server"
 import { listAgents } from "../../lib/openclaw-store"
 import { gatewayToolInvoke } from "../../lib/openclaw-gateway"
+import { getRemoteGateway } from "../../lib/openclaw-remote"
+import { errorPayload, resolveWsClient } from "../../lib/openclaw-resolve"
 
 /**
- * Fetches the live session list from all connected OpenClaw gateways.
- *
- * Queries each connected agent's gateway URL for sessions,
- * plus the default env gateway as fallback.
+ * GET  /api/openclaw/sessions            — list sessions (v3 + legacy fallback)
+ * POST /api/openclaw/sessions            — create a session: { kind: "chat" | "cowork", agentId? }
  */
 
 const DEFAULT_GATEWAY_URL = process.env.OPENCLAW_GATEWAY_URL || ""
 const DEFAULT_GATEWAY_TOKEN = process.env.OPENCLAW_GATEWAY_TOKEN || ""
 
-export type GatewaySession = {
-  key: string
-  kind: string
-  chatType: string
-  sessionId: string
-  updatedAt: number
-  inputTokens: number
-  outputTokens: number
-  totalTokens: number
-  contextTokens: number
-  model: string
-  modelProvider: string
-  origin?: {
-    provider?: string
-    label?: string
-    from?: string
-    surface?: string
-    chatType?: string
-  }
-  lastChannel?: string
-  deliveryContext?: Record<string, string>
-}
+export async function GET(req: Request) {
+  const url = new URL(req.url)
+  const agentId = url.searchParams.get("agentId") ?? undefined
 
-async function fetchSessions(gatewayUrl: string, gatewayToken: string): Promise<GatewaySession[]> {
-  try {
-    const result = (await gatewayToolInvoke(gatewayUrl, gatewayToken, "sessions_list", {}, 5000)) as {
-      details?: { sessions: GatewaySession[]; count: number }
+  // Prefer v3 listSessions when we can resolve a ws client.
+  const resolved = resolveWsClient(agentId)
+  if ("client" in resolved) {
+    try {
+      const sessions = await resolved.client.listSessions(Number(url.searchParams.get("limit")) || 100)
+      return NextResponse.json({ ok: true, source: "v3", sessions, count: sessions.length })
+    } catch (err) {
+      return NextResponse.json({ ok: false, ...errorPayload(err) }, { status: 502 })
     }
-    return result?.details?.sessions ?? []
-  } catch {
-    return []
   }
-}
 
-export async function GET() {
+  // Legacy fallback: aggregate `sessions_list` over every gateway we know of.
   try {
-    // Collect unique gateway URLs from connected agents + default
     const gateways = new Map<string, string>()
-
-    if (DEFAULT_GATEWAY_URL) {
-      gateways.set(DEFAULT_GATEWAY_URL, DEFAULT_GATEWAY_TOKEN)
-    }
-
+    if (DEFAULT_GATEWAY_URL) gateways.set(DEFAULT_GATEWAY_URL, DEFAULT_GATEWAY_TOKEN)
+    const remote = getRemoteGateway()
+    if (remote && !gateways.has(remote.url)) gateways.set(remote.url, remote.token)
     for (const agent of listAgents()) {
-      if (agent.url && !gateways.has(agent.url)) {
-        gateways.set(agent.url, agent.webhookAuthHeader)
-      }
+      if (agent.url && !gateways.has(agent.url)) gateways.set(agent.url, agent.webhookAuthHeader)
     }
+    if (gateways.size === 0) return NextResponse.json({ ok: true, sessions: [], count: 0 })
 
-    if (gateways.size === 0) {
-      return NextResponse.json({ sessions: [], count: 0 })
-    }
-
-    // Query all gateways in parallel
     const results = await Promise.allSettled(
-      Array.from(gateways.entries()).map(([url, token]) => fetchSessions(url, token))
+      Array.from(gateways.entries()).map(async ([u, t]) => {
+        try {
+          const r = (await gatewayToolInvoke(u, t, "sessions_list", {}, 5000)) as {
+            details?: { sessions: unknown[] }
+          }
+          return r?.details?.sessions ?? []
+        } catch {
+          return []
+        }
+      })
     )
-
-    const allSessions: GatewaySession[] = []
-    for (const result of results) {
-      if (result.status === "fulfilled") {
-        allSessions.push(...result.value)
-      }
-    }
-
-    return NextResponse.json({
-      sessions: allSessions,
-      count: allSessions.length,
-    })
+    const all: unknown[] = []
+    for (const r of results) if (r.status === "fulfilled") all.push(...r.value)
+    return NextResponse.json({ ok: true, source: "legacy", sessions: all, count: all.length })
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
-    return NextResponse.json(
-      { error: "Failed to reach OpenClaw Gateway", detail: message },
-      { status: 502 }
-    )
+    return NextResponse.json({ ok: false, ...errorPayload(err) }, { status: 502 })
+  }
+}
+
+export async function POST(req: Request) {
+  let body: { kind?: "chat" | "cowork"; agentId?: string }
+  try { body = await req.json() } catch {
+    return NextResponse.json({ ok: false, error: "Invalid JSON" }, { status: 400 })
+  }
+  const kind = body.kind ?? "chat"
+
+  const resolved = resolveWsClient(body.agentId)
+  if ("error" in resolved) return NextResponse.json({ ok: false, error: resolved.error }, { status: resolved.status })
+
+  try {
+    const key = kind === "cowork"
+      ? await resolved.client.createCoworkSession()
+      : await resolved.client.createChatSession()
+    return NextResponse.json({ ok: true, sessionKey: key, kind })
+  } catch (err) {
+    return NextResponse.json({ ok: false, ...errorPayload(err) }, { status: 502 })
   }
 }

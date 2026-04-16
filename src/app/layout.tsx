@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Inter, Geist_Mono } from "next/font/google";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { KeyboardProvider } from "@/components/xo/keyboard-provider";
+import { ThemeProvider } from "@/components/theme-provider";
 import "./globals.css";
 
 const inter = Inter({
@@ -28,11 +29,14 @@ export default function RootLayout({
     <html
       lang="en"
       className={`${inter.variable} ${geistMono.variable} h-full antialiased`}
+      suppressHydrationWarning
     >
-      <body className="min-h-full flex flex-col">
-        <TooltipProvider>
-          <KeyboardProvider>{children}</KeyboardProvider>
-        </TooltipProvider>
+      <body className="min-h-full flex flex-col" suppressHydrationWarning>
+        <ThemeProvider>
+          <TooltipProvider>
+            <KeyboardProvider>{children}</KeyboardProvider>
+          </TooltipProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

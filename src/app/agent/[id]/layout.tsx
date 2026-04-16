@@ -1,6 +1,7 @@
 import { AppSidebar } from "@/components/app-sidebar"
-import { SiteHeader } from "@/components/site-header"
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
+import { OpenClawEventProvider } from "@/components/xo/openclaw/openclaw-event-provider"
+import { GatewayAutoConnect } from "@/components/xo/openclaw/gateway-auto-connect"
 import { findAgent } from "@/lib/find-agent"
 import { notFound } from "next/navigation"
 
@@ -27,6 +28,8 @@ export default async function AgentLayout({
     >
       <AppSidebar variant="inset" />
       <SidebarInset className="overflow-y-auto">
+        <OpenClawEventProvider />
+        <GatewayAutoConnect />
         {children}
       </SidebarInset>
     </SidebarProvider>

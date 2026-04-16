@@ -1,5 +1,7 @@
 import { AppSidebar } from "@/components/app-sidebar"
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
+import { OpenClawEventProvider } from "@/components/xo/openclaw/openclaw-event-provider"
+import { GatewayAutoConnect } from "@/components/xo/openclaw/gateway-auto-connect"
 
 export default function AgentSoloLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -14,6 +16,8 @@ export default function AgentSoloLayout({ children }: { children: React.ReactNod
     >
       <AppSidebar variant="inset" />
       <SidebarInset className="overflow-y-auto">
+        <OpenClawEventProvider />
+        <GatewayAutoConnect />
         {children}
       </SidebarInset>
     </SidebarProvider>

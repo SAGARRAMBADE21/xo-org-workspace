@@ -10,6 +10,7 @@ import {
   LoaderIcon, CheckCircleIcon, XCircleIcon, RefreshCwIcon,
   PlusIcon, ZapIcon, Trash2Icon, WifiIcon, WifiOffIcon,
 } from "lucide-react"
+import { ToolsList } from "@/components/xo/openclaw/tools-list"
 
 interface ConnectedAgent {
   agentId: string
@@ -316,6 +317,9 @@ export function OpenClawConnector() {
               </Button>
             </>
           )}
+        </div>
+        <div className="mt-3">
+          <ToolsList />
         </div>
       </CardContent>
     </Card>

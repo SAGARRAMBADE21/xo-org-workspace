@@ -1,5 +1,9 @@
 import { Separator } from "@/components/ui/separator"
 import { SidebarTrigger } from "@/components/ui/sidebar"
+import { ThemeToggle } from "@/components/theme-toggle"
+import { SoundToggle } from "@/components/sound-toggle"
+import { ConnectionStatus } from "@/components/xo/openclaw/connection-status"
+import { SessionsDrawer } from "@/components/xo/openclaw/sessions-drawer"
 
 export function SiteHeader({ title = "Dashboard" }: { title?: string }) {
   return (
@@ -11,6 +15,12 @@ export function SiteHeader({ title = "Dashboard" }: { title?: string }) {
           className="mx-2 h-4 data-vertical:self-auto"
         />
         <h1 className="text-base font-medium">{title}</h1>
+        <div className="ml-auto flex items-center gap-2">
+          <ConnectionStatus />
+          <SessionsDrawer />
+          <SoundToggle />
+          <ThemeToggle />
+        </div>
       </div>
     </header>
   )

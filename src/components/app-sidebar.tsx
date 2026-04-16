@@ -9,6 +9,7 @@ import { ContextSwitcher } from "@/components/xo/context-switcher"
 import {
   Sidebar,
   SidebarContent,
+  SidebarFooter,
   SidebarGroup,
   SidebarGroupLabel,
   SidebarHeader,
@@ -16,6 +17,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
+import { ProfileSwitcher } from "@/components/xo/openclaw/profile-switcher"
 import { cn } from "@/lib/utils"
 import { getMode, getAgentId } from "@/lib/mode"
 import {
@@ -37,6 +39,7 @@ import {
   ArchiveIcon,
   ChevronDownIcon,
   LinkIcon,
+  CalendarClockIcon,
 } from "lucide-react"
 
 // ─── Static nav data ─────────────────────────────────────────
@@ -48,6 +51,7 @@ const orgNav = [
   { title: "Agents", url: "/org/agents", icon: <UsersIcon /> },
   { title: "Objectives", url: "/org/objectives", icon: <TargetIcon /> },
   { title: "Connections", url: "/org/connections", icon: <LinkIcon /> },
+  { title: "Scheduled jobs", url: "/org/cron", icon: <CalendarClockIcon /> },
 ]
 
 const agentSoloNav = [
@@ -532,6 +536,9 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
           </SidebarMenu>
         </SidebarGroup>
       </SidebarContent>
+      <SidebarFooter className="p-2">
+        <ProfileSwitcher />
+      </SidebarFooter>
     </Sidebar>
   )
 }

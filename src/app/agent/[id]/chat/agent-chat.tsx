@@ -74,7 +74,48 @@ import {
   ensureSessionMeta,
   type StoredMessage,
 } from "@/lib/session-store"
+import { chatSounds } from "@/lib/chat-sounds"
+import { ApprovalBanner } from "@/components/xo/openclaw/approval-banner"
+import { TokenUsageBar } from "@/components/xo/openclaw/token-usage-bar"
+import { AgentActivity } from "@/components/xo/openclaw/agent-activity"
+import { ConnectionStatus } from "@/components/xo/openclaw/connection-status"
+import { ModelPicker } from "@/components/xo/openclaw/model-picker"
+import { useChatStore } from "@/stores/openclaw-chat-store"
+import { useConnectionStore } from "@/stores/openclaw-connection-store"
+import { useHistory } from "@/hooks/openclaw/use-history"
+import { stripEchoPreamble } from "@/lib/openclaw/services/chat-service"
+import { ChatPane } from "@/components/xo/openclaw/chat-pane"
+import type { ActivityInfo, TokenUsage } from "@/types/openclaw"
 import type { FC } from "react"
+
+const DELTA_KEYS = ["delta", "chunk", "text", "content", "message", "data", "body"] as const
+
+function deepExtractDelta(payload: unknown, depth = 0): string {
+  if (depth > 10) return ""
+  if (typeof payload === "string") return payload
+  if (!payload || typeof payload !== "object") return ""
+  if (Array.isArray(payload)) {
+    let out = ""
+    for (const v of payload) out += deepExtractDelta(v, depth + 1)
+    return out
+  }
+  const obj = payload as Record<string, unknown>
+  for (const k of DELTA_KEYS) {
+    const v = obj[k]
+    if (typeof v === "string") return v
+    if (v && typeof v === "object") {
+      const nested = deepExtractDelta(v, depth + 1)
+      if (nested) return nested
+    }
+  }
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === "object") {
+      const nested = deepExtractDelta(v, depth + 1)
+      if (nested) return nested
+    }
+  }
+  return ""
+}
 
 const ROLE_STYLES: Record<AgentRole, { bg: string; text: string }> = {
   Research:    { bg: "bg-blue-500/20",   text: "text-blue-400" },
@@ -112,11 +153,116 @@ function createAgentAdapter(agent: Agent, sessionId: string): ChatModelAdapter {
         text: userText,
         timestamp: Date.now(),
       })
+      chatSounds.send()
 
-      // Send through OpenClaw Gateway
+      // ── Path A: browser-direct v3 ChatService (preferred) ────
+      const connState = useConnectionStore.getState()
+      if (connState.state === "connected" && connState.services?.chat) {
+        const chatService = connState.services.chat
+        // Force-cycle isStreaming so subscribers re-fire even if the
+        // previous turn left the flag dirty.
+        useChatStore.getState().setStreaming(false)
+        useChatStore.getState().clear()
+        useChatStore.getState().setStreaming(true)
+
+        let directText = ""
+        let stopped = false
+        const unsubscribe = useChatStore.subscribe((s) => {
+          directText = s.streamingContent
+          if (s.streamingContent) {
+            // periodic yields so assistant-ui renders progressively
+          }
+        })
+
+        // Kick off send without awaiting it so the polling loop starts
+        // streaming deltas as soon as they arrive. chat.send resolving is
+        // orthogonal to event delivery; some gateways don't respond to the
+        // RPC until the full generation finishes.
+        let sendError: string | null = null
+        let sendDone = false
+        const sendPromise = (async () => {
+          try {
+            await chatService.send(userText)
+          } catch (err) {
+            sendError = err instanceof Error ? err.message : String(err)
+          } finally {
+            sendDone = true
+          }
+        })()
+
+        // Drain the chat store. Exit when:
+        //   (a) streaming flips false AND we've either seen text or sendDone, or
+        //   (b) no delta arrived for the idle budget (15 s cold, 5 s once the
+        //       chat.send RPC has already resolved), or
+        //   (c) chat.send rejected with an error.
+        const coldIdleMs = 15_000
+        const warmIdleMs = 5_000
+        let lastChangeAt = Date.now()
+        while (!stopped) {
+          if (sendError) {
+            unsubscribe()
+            useChatStore.getState().setStreaming(false)
+            appendSessionMessage(sessionId, {
+              id: `msg_${Date.now()}_err`,
+              role: "assistant",
+              text: sendError,
+              timestamp: Date.now(),
+            })
+            yield { content: [{ type: "text" as const, text: sendError }] }
+            return
+          }
+          const s = useChatStore.getState()
+          if (!s.isStreaming && s.streamingContent === "" && (sendDone || directText)) {
+            stopped = true
+            break
+          }
+          if (s.streamingContent && s.streamingContent !== directText) {
+            directText = s.streamingContent
+            lastChangeAt = Date.now()
+          }
+          const raw = s.streamingContent || directText || ""
+          const clean = stripEchoPreamble(raw, userText)
+          yield { content: [{ type: "text" as const, text: clean }] }
+          const budget = sendDone ? warmIdleMs : coldIdleMs
+          if (Date.now() - lastChangeAt > budget) {
+            useChatStore.getState().finalizeDelta()
+            stopped = true
+            break
+          }
+          await new Promise((r) => setTimeout(r, 80))
+        }
+        unsubscribe()
+        // Always clear isStreaming on the way out — even on the success
+        // path — so the next turn starts with a clean slate.
+        useChatStore.getState().setStreaming(false)
+        // Let the in-flight chat.send settle so we don't leak the promise.
+        await Promise.race([sendPromise, new Promise((r) => setTimeout(r, 500))])
+
+        const finalisedRaw = useChatStore.getState().messages
+          .filter((m) => m.role === "agent")
+          .at(-1)?.content ?? directText
+
+        const finalised = stripEchoPreamble(finalisedRaw, userText)
+        const textToShow = finalised && finalised.trim().length > 0
+          ? finalised
+          : "No response from the gateway within the idle window. Check the gateway logs or try again."
+
+        appendSessionMessage(sessionId, {
+          id: `msg_${Date.now()}_assistant`,
+          role: "assistant",
+          text: textToShow,
+          timestamp: Date.now(),
+        })
+        chatSounds.receive()
+        yield { content: [{ type: "text" as const, text: textToShow }] }
+        return
+      }
+
+      // ── Path B: REST fallback (SSE then unary) ───────────────
       let responseText = ""
+      let streamed = false
       try {
-        const res = await fetch("/api/openclaw/chat", {
+        const res = await fetch("/api/openclaw/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -125,14 +271,104 @@ function createAgentAdapter(agent: Agent, sessionId: string): ChatModelAdapter {
             message: userText,
           }),
         })
-        const data = await res.json()
-        if (data.ok && data.data?.response) {
-          responseText = data.data.response
-        } else {
-          responseText = data.error ?? "Failed to get response from agent."
+        if (res.ok && res.body && res.headers.get("content-type")?.includes("text/event-stream")) {
+          streamed = true
+          const reader = res.body.getReader()
+          const decoder = new TextDecoder()
+          let buf = ""
+          let currentEvent = ""
+          let accumulated = ""
+          const chatStore = useChatStore.getState()
+          chatStore.setStreaming(true)
+          while (true) {
+            const { value, done } = await reader.read()
+            if (done) break
+            buf += decoder.decode(value, { stream: true })
+            const lines = buf.split("\n")
+            buf = lines.pop() ?? ""
+            for (const line of lines) {
+              if (line.startsWith("event: ")) currentEvent = line.slice(7).trim()
+              else if (line.startsWith("data: ")) {
+                try {
+                  const payload = JSON.parse(line.slice(6)) as Record<string, unknown>
+                  const isTextEvent =
+                    currentEvent === "chat.delta" ||
+                    currentEvent === "streaming.delta" ||
+                    currentEvent === "session.message" ||
+                    currentEvent === "chat.message" ||
+                    currentEvent === "agent.message" ||
+                    currentEvent === "message" ||
+                    currentEvent === "chat" ||
+                    currentEvent === "chat.final" ||
+                    currentEvent === "chat.complete" ||
+                    currentEvent === "streaming.complete"
+                  if (isTextEvent) {
+                    const incoming = deepExtractDelta(payload)
+                    if (incoming) {
+                      if (!accumulated) {
+                        accumulated = incoming
+                        responseText += incoming
+                      } else if (incoming.startsWith(accumulated)) {
+                        const suffix = incoming.slice(accumulated.length)
+                        accumulated = incoming
+                        responseText += suffix
+                      } else if (!accumulated.startsWith(incoming)) {
+                        accumulated += incoming
+                        responseText += incoming
+                      }
+                    }
+                  } else if (currentEvent === "session.tool") {
+                    const activity: ActivityInfo = {
+                      kind: "tool_use",
+                      content: String(payload.content ?? ""),
+                      toolName: typeof payload.name === "string" ? (payload.name as string) : (payload.tool as string | undefined),
+                    }
+                    useChatStore.getState().addActivity(activity)
+                  } else if (currentEvent === "token.usage") {
+                    const usage = payload.usage as TokenUsage | undefined
+                    if (usage) useChatStore.getState().setTokenUsage(usage)
+                  }
+                } catch { /* ignore */ }
+              }
+            }
+          }
         }
-      } catch {
-        responseText = "Unable to reach the gateway. Check your connection."
+      } catch { /* fall through to unary */ }
+
+      // If the SSE path completed but produced no text (gateway sent only
+      // unrecognised event shapes), fall back to the unary RPC so the user
+      // doesn't see an empty bubble.
+      if (streamed && !responseText) {
+        streamed = false
+      }
+
+      // Always strip the gateway's preamble from Path-B text before it
+      // reaches the bubble, regardless of which sub-path produced it.
+      if (streamed) responseText = stripEchoPreamble(responseText, userText)
+
+      if (!streamed) {
+        try {
+          const res = await fetch("/api/openclaw/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              agentId: agent.id,
+              sessionKey: `agent:${agent.id}:${sessionId}`,
+              message: userText,
+            }),
+          })
+          const data = await res.json()
+          if (data.ok && data.data?.response) {
+            responseText = stripEchoPreamble(String(data.data.response), userText)
+            if (data.data.usage) useChatStore.getState().setTokenUsage(data.data.usage as TokenUsage)
+          } else {
+            responseText = data.error ?? "Failed to get response from agent."
+            chatSounds.error()
+          }
+        } catch {
+          responseText = "Unable to reach the gateway. Check your connection."
+          chatSounds.error()
+        }
       }
 
       // Save assistant message to localStorage
@@ -142,6 +378,16 @@ function createAgentAdapter(agent: Agent, sessionId: string): ChatModelAdapter {
         text: responseText,
         timestamp: Date.now(),
       })
+      chatSounds.receive()
+
+      // Stream character-by-character with subtle typing tick
+      const chunkSize = 3
+      for (let i = 0; i < responseText.length; i += chunkSize) {
+        const partial = responseText.slice(0, i + chunkSize)
+        if (i % 12 === 0) chatSounds.typing()
+        yield { content: [{ type: "text" as const, text: partial }] }
+        await new Promise((r) => setTimeout(r, 12))
+      }
 
       yield {
         content: [{ type: "text" as const, text: responseText }],
@@ -200,6 +446,9 @@ const AssistantMessage: FC<{ agent: Agent }> = ({ agent }) => {
                 return null
               }}
             </MessagePrimitive.Parts>
+          </div>
+          <div className="mt-2">
+            <AgentActivity />
           </div>
           <div className="mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
             <ActionBarPrimitive.Root
@@ -373,30 +622,33 @@ const AgentThread: FC<{ agent: Agent; sessionId: string; restoredMessages: Store
 
   return (
     <ThreadPrimitive.Root className="flex h-full flex-col bg-background">
+      <div className="px-4 pt-2">
+        <ApprovalBanner />
+      </div>
       <ThreadPrimitive.Viewport className="flex flex-1 flex-col overflow-y-scroll scroll-smooth">
         <AuiIf condition={(s) => s.thread.isEmpty}>
           {restoredMessages.length > 0 ? (
             <RestoredMessages messages={restoredMessages} agent={agent} />
           ) : (
-            <div className="flex flex-1 flex-col items-center justify-center px-4">
-              <Avatar className={cn("size-14 mb-4", role.bg)}>
+            <div className="flex flex-1 flex-col items-center justify-center px-4 py-10">
+              <Avatar className={cn("size-16 mb-5 ring-1 ring-border/40", role.bg)}>
                 <AvatarFallback
-                  className={cn("text-lg font-bold tracking-wide", role.bg, role.text)}
+                  className={cn("text-xl font-bold tracking-wide", role.bg, role.text)}
                 >
                   {initials}
                 </AvatarFallback>
                 <AvatarBadge className={STATUS_BADGE[agent.status]} />
               </Avatar>
-              <h1 className="text-xl font-semibold text-foreground">
+              <h1 className="text-2xl font-semibold tracking-tight text-foreground">
                 {agent.name}
               </h1>
-              <p className={cn("text-sm font-medium mt-0.5", role.text)}>
+              <p className={cn("text-sm font-medium mt-1", role.text)}>
                 {agent.role}
               </p>
-              <p className="mt-2 text-sm text-muted-foreground text-center max-w-sm">
+              <p className="mt-3 text-sm text-muted-foreground text-center max-w-sm">
                 Send a message to start a conversation with {agent.name}.
               </p>
-              <p className="mt-1 text-[10px] text-muted-foreground/40 font-mono">
+              <p className="mt-2 text-[10px] text-muted-foreground/40 font-mono">
                 session: {sessionId}
               </p>
             </div>
@@ -414,6 +666,13 @@ const AgentThread: FC<{ agent: Agent; sessionId: string; restoredMessages: Store
         </ThreadPrimitive.Messages>
 
         <ThreadPrimitive.ViewportFooter className="sticky bottom-0 mt-auto flex-shrink-0 bg-background px-4 pb-4 pt-2">
+          <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-2 pb-1 px-1">
+            <ConnectionStatus compact />
+            <div className="flex items-center gap-2">
+              <ModelPicker sessionKey={`agent:${agent.id}:${sessionId}`} />
+              <TokenUsageBar />
+            </div>
+          </div>
           <AgentComposer agentName={agent.name} />
         </ThreadPrimitive.ViewportFooter>
       </ThreadPrimitive.Viewport>
@@ -780,19 +1039,39 @@ export function AgentChat({ agent, sessionId }: { agent: Agent; sessionId?: stri
     ensureSessionMeta(activeSessionId)
   }, [activeSessionId])
 
-  const runtime = useLocalRuntime(createAgentAdapter(agent, activeSessionId))
+  // Preload gateway history (v3 `chat.history`) and merge into the
+  // localStorage-restored set, deduplicated by id. Silently no-ops when
+  // the gateway isn't in ws mode.
+  const gatewaySessionKey = `agent:${agent.id}:${activeSessionId}`
+  const { messages: gatewayMessages } = useHistory(gatewaySessionKey, 100, agent.id)
+  useEffect(() => {
+    if (gatewayMessages.length === 0) return
+    setRestoredMessages((prev) => {
+      const seen = new Set(prev.map((m) => m.id))
+      const mapped: StoredMessage[] = gatewayMessages
+        .filter((m) => !seen.has(m.id))
+        .map((m) => ({
+          id: m.id,
+          role: m.role === "user" ? "user" : "assistant",
+          text: m.text,
+          timestamp: m.createdMs,
+        }))
+      return [...mapped, ...prev]
+    })
+  }, [gatewayMessages])
+
+  // The old assistant-ui adapter was wiping the chat store when it ran
+  // speculatively, so we no longer construct a runtime at all — the
+  // browser-direct ChatPane drives chat on its own.
+  void createAgentAdapter
+  void useLocalRuntime
+  void restoredMessages
 
   return (
     <div className="h-[calc(100vh-var(--header-height))] min-h-0">
       <ResizablePanelGroup orientation="horizontal">
         <ResizablePanel defaultSize={60} minSize={35}>
-          <AssistantRuntimeProvider runtime={runtime}>
-            <AgentThread
-              agent={agent}
-              sessionId={activeSessionId}
-              restoredMessages={restoredMessages}
-            />
-          </AssistantRuntimeProvider>
+          <ChatPane title={agent.name} />
         </ResizablePanel>
         <ResizableHandle withHandle />
         <ResizablePanel defaultSize={40} minSize={20}>

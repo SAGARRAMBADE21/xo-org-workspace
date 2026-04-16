@@ -259,9 +259,26 @@ export async function invokeWebhook(
     signal: AbortSignal.timeout(timeoutMs),
   })
 
+  // ── Safe JSON parse: validate Content-Type before parsing ──
+  async function safeJsonParse<T>(r: Response): Promise<{ data?: T; error?: string }> {
+    const ct = r.headers.get("content-type") ?? ""
+    if (!ct.includes("application/json") && !ct.includes("+json")) {
+      const snippet = await r.text().catch(() => "").then((t) => t.slice(0, 200))
+      const kind = ct.includes("html") ? "HTML" : `non-JSON (${ct || "no Content-Type"})`
+      return { error: `Webhook returned ${kind} instead of JSON — check the agent URL. Body: ${snippet}` }
+    }
+    try {
+      return { data: (await r.json()) as T }
+    } catch (e) {
+      return { error: `Webhook returned invalid JSON: ${(e as Error).message}` }
+    }
+  }
+
   // ── Handle sync response (200 OK) ─────────────────────────
   if (res.status === 200) {
-    const body = await res.json() as WebhookSyncResponse
+    const parsed = await safeJsonParse<WebhookSyncResponse>(res)
+    if (parsed.error) return { ok: false, sync: true, error: parsed.error }
+    const body = parsed.data!
 
     // Detect "unknown_session" → clear and retry
     if (body.error?.includes("unknown_session") && !_isRetry) {
@@ -311,7 +328,9 @@ export async function invokeWebhook(
 
   // ── Handle async response (202 Accepted) ───────────────────
   if (res.status === 202) {
-    const body = await res.json() as WebhookAsyncResponse
+    const parsed = await safeJsonParse<WebhookAsyncResponse>(res)
+    if (parsed.error) return { ok: false, sync: true, error: parsed.error }
+    const body = parsed.data!
 
     console.log(`[openclaw] 202 Accepted run=${ctx.runId} executionId=${body.executionId}`)
 
